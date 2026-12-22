@@ -1,0 +1,1 @@
+ALTER TABLE creations ADD COLUMN transparent INTEGER NOT NULL DEFAULT 0;
