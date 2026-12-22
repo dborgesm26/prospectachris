@@ -43,6 +43,34 @@
       "when": 1797913260704,
       "tag": "0006_criacao_fundo_transparente",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797917228605,
+      "tag": "0007_criacao_imagem_no_banco_sem_armazenamento_externo",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797917465731,
+      "tag": "0008_remove_armazenamento_externo_blob_key_e_chaves_antigas",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797950089440,
+      "tag": "0009_fila_de_prospeccao_do_muse",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797950806317,
+      "tag": "0010_filtros_no_pedido_de_prospeccao",
+      "breakpoints": true
     }
   ]
 }

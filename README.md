@@ -7,12 +7,17 @@ abertura, ele escuta o nicho e a cidade e captura os leads sozinho.
 
 ## As 3 seções
 
-- **Prospectar** — coleta negócios locais sem site (até 20 leads por
-  busca, fonte gratuita OpenStreetMap, sem chave nem cadastro). Cards
-  com WhatsApp em destaque, ou Instagram quando não há celular, e
-  controle de já abordados. Leads capturados nunca somem atrás dos
-  filtros; ao atualizar a página, a lista limpa sozinha. Abrir,
-  atualizar ou entrar de novo no painel sempre cai nesta seção.
+- **Prospectar** — um botão só, **PROSPECTAR AGORA** (ou tocar no Chris
+  e falar nicho e cidade): grava o pedido na fila com os filtros
+  marcados (só sem site próprio / só celular) e o Chris prospecta até
+  20 leads normais do nicho/cidade, conferindo WhatsApp e Instagram. A
+  lista aparece nos cards com o selo **PROSPECTADO PELO CHRIS**, com
+  WhatsApp em destaque, ou Instagram quando não há celular, e controle
+  de já abordados. Ao abrir, atualizar ou sair e voltar ao painel, os
+  leads já entregues somem para uma nova prospecção; um pedido ainda
+  pendente ou em andamento continua na fila e a lista aparece quando
+  ficar pronta. Trocar de seção não limpa nada. Abrir, atualizar ou
+  entrar de novo no painel sempre cai nesta seção.
 - **Prompts** — gerador de prompt profissional para o Claude: 22 nichos
   + Outro, dados opcionais da empresa tecidos no prompt, botão
   **CRIAR PROMPT**, copiar/baixar `.txt` e biblioteca de prompts salvos
@@ -21,9 +26,10 @@ abertura, ele escuta o nicho e a cidade e captura os leads sozinho.
 - **Criação** — imagens grátis sem chave nem cadastro, por cadeia de
   fontes com reserva automática (dá para gerar várias seguidas): campo
   livre "O que você quer na imagem?", nicho/tipo/estilo/formato,
-  contador diário, galeria salva e **Remover fundo** virando PNG
-  transparente, inclusive de foto enviada. Para vídeo, monta o prompt
-  profissional e o botão copia e abre o Google Flow.
+  contador diário, galeria salva no próprio banco do painel e
+  **Remover fundo** virando PNG transparente, inclusive de foto
+  enviada. Para vídeo, monta o prompt profissional e o botão copia e
+  abre o Google Flow.
 
 Totalmente responsivo: celular pequeno/grande, celular deitado, tablet
 e desktop, sem rolagem lateral.
@@ -38,10 +44,12 @@ client/          React + TypeScript + Tailwind (interface, voz, assets)
   src/creationStudio.ts    cadeia de fontes de imagem
   src/backgroundRemoval.ts remoção de fundo no navegador
   src/voiceCommand.ts      comando de voz (nicho/cidade)
-server/src/      ações do servidor (coleta, prompts salvos, galeria)
+server/src/      ações do servidor (fila de prospecção, leads, prompts
+                 salvos, galeria de imagens)
   actions.ts
-  schema.ts      tabelas (leads, prompts, criações, limite diário)
-drizzle/         migrações SQL do banco (SQLite)
+  schema.ts      tabelas (leads, pedidos da fila, prompts, criações,
+                 limite diário)
+drizzle/         migrações SQL do banco (SQLite), 0001 a 0010
 space.json       metadados do painel
 ```
 
@@ -69,5 +77,6 @@ bun run build:server  # só o server
 ## Dados e privacidade
 
 Este pacote contém **só o código-fonte**: sem banco de dados, sem leads
-coletados, sem imagens geradas e sem nenhuma chave ou segredo. A coleta
-e a geração de imagens usam fontes gratuitas sem chave nem cadastro.
+coletados, sem pedidos da fila, sem imagens geradas e sem nenhuma chave
+ou segredo. A geração de imagens usa fontes gratuitas sem chave nem
+cadastro.

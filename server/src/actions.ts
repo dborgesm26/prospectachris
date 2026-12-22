@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq, sql } from "drizzle-orm";
+import { asc, desc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 const SOCIAL_HOSTS = [
@@ -15,7 +15,7 @@ const SOCIAL_HOSTS = [
 
 type SiteType = "sem_site" | "rede_social" | "site_proprio";
 type PhoneType = "celular" | "fixo" | "desconhecido";
-type Source = "osm" | "google";
+type Source = "osm" | "google" | "muse";
 
 const USER_AGENT =
   "ProspectaChris/1.0 (painel pessoal de prospeccao de negocios locais; OpenStreetMap)";
@@ -102,6 +102,12 @@ const leadSchema = z.object({
   city: z.string().nullable(),
   openingHours: z.string().nullable(),
   instagramUri: z.string().nullable(),
+  // "muse" = entregue pela fila de prospecção (selo na tela; some ao
+  // abrir/atualizar o painel, para uma nova prospecção);
+  // "coleta" = coleta automática da sessão.
+  origin: z.enum(["coleta", "muse"]),
+  note: z.string().nullable(),
+  requestId: z.number().nullable(),
   score: z.number(),
   approached: z.boolean(),
   collectedAt: z.string(),
@@ -127,10 +133,75 @@ function toLead(row: LeadRow): z.infer<typeof leadSchema> {
     city: row.city,
     openingHours: row.openingHours,
     instagramUri: row.instagramUri,
+    origin: row.requestId != null ? ("muse" as const) : ("coleta" as const),
+    note: row.note,
+    requestId: row.requestId,
     score: row.score,
     approached: row.approached === 1,
     collectedAt: row.collectedAt.toISOString(),
   };
+}
+
+/**
+ * Fila de prospecção do Muse: o pedido mais recente que ainda vale
+ * para a tela (cancelados/substituídos não aparecem). O painel
+ * consulta o estado a cada poucos segundos enquanto o pedido está
+ * pendente ou em andamento; quando conclui, os leads (origin "muse")
+ * aparecem nos mesmos cards.
+ */
+const prospectRequestSchema = z.object({
+  id: z.number(),
+  segment: z.string(),
+  city: z.string(),
+  onlyNoOwnSite: z.boolean(),
+  onlyMobile: z.boolean(),
+  status: z.enum(["pending", "in_progress", "completed", "error"]),
+  errorMessage: z.string().nullable(),
+  leadCount: z.number(),
+  createdAt: z.string(),
+  startedAt: z.string().nullable(),
+  completedAt: z.string().nullable(),
+});
+
+type ProspectRequestRow = typeof schema.prospectRequests.$inferSelect;
+
+function toProspectRequest(
+  row: ProspectRequestRow,
+  leadCount: number,
+): z.infer<typeof prospectRequestSchema> {
+  return {
+    id: row.id,
+    segment: row.segment,
+    city: row.city,
+    onlyNoOwnSite: row.onlyNoOwnSite === 1,
+    onlyMobile: row.onlyMobile === 1,
+    // Cancelled rows never reach the screen; callers filter them out.
+    status: row.status === "cancelled" ? "error" : row.status,
+    errorMessage: row.errorMessage,
+    leadCount,
+    createdAt: row.createdAt.toISOString(),
+    startedAt: row.startedAt?.toISOString() ?? null,
+    completedAt: row.completedAt?.toISOString() ?? null,
+  };
+}
+
+async function loadQueue(
+  ctx: Ctx,
+): Promise<z.infer<typeof prospectRequestSchema> | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.prospectRequests)
+    .where(ne(schema.prospectRequests.status, "cancelled"))
+    .orderBy(desc(schema.prospectRequests.id))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return null;
+  const delivered = await db
+    .select({ id: schema.leads.id })
+    .from(schema.leads)
+    .where(eq(schema.leads.requestId, row.id));
+  return toProspectRequest(row, delivered.length);
 }
 
 const stateResponse = z.object({
@@ -138,19 +209,29 @@ const stateResponse = z.object({
   totalLeads: z.number(),
   approachedCount: z.number(),
   noSiteCount: z.number(),
+  queue: prospectRequestSchema.nullable(),
 });
 
 async function loadState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
+  // Leads and the queue are the owner's private prospecting: a verified
+  // non-owner viewer (shared guest/peer) and any unverified caller get
+  // an empty state instead of the owner's list.
+  if (!ctx.viewer || ctx.viewer.isOwner !== true) {
+    return { leads: [], totalLeads: 0, approachedCount: 0, noSiteCount: 0, queue: null };
+  }
   const db = ctx.db<typeof schema>();
   const rows = await db
     .select()
     .from(schema.leads)
     .orderBy(desc(schema.leads.score), desc(schema.leads.collectedAt))
     .limit(500);
-  // Approached leads sink below unapproached; inside each group,
-  // leads with a mobile number come first, then score order.
+  // Approached leads sink below unapproached; inside each group, the
+  // Muse queue result comes first (it is the list the user asked
+  // for), then leads with a mobile number, then score order.
   const sorted = [...rows].sort((a, b) => {
     if (a.approached !== b.approached) return a.approached - b.approached;
+    const museRank = (row: LeadRow) => (row.requestId != null ? 0 : 1);
+    if (museRank(a) !== museRank(b)) return museRank(a) - museRank(b);
     const mobileRank = (row: LeadRow) => (row.phoneType === "celular" ? 0 : 1);
     if (mobileRank(a) !== mobileRank(b)) return mobileRank(a) - mobileRank(b);
     return b.score - a.score;
@@ -160,6 +241,7 @@ async function loadState(ctx: Ctx): Promise<z.infer<typeof stateResponse>> {
     totalLeads: rows.length,
     approachedCount: rows.filter((r) => r.approached === 1).length,
     noSiteCount: rows.filter((r) => r.siteType !== "site_proprio").length,
+    queue: await loadQueue(ctx),
   };
 }
 
@@ -219,9 +301,14 @@ async function saveLeads(
 ): Promise<{ kept: number; newLeads: number; noSite: number; withMobile: number }> {
   const db = ctx.db<typeof schema>();
   const existing = await db.select().from(schema.leads);
-  const byPlaceId = new Map(existing.map((r) => [r.placeId, r]));
+  // Leads delivered by the Muse queue are never matched, overwritten
+  // or duplicated by the automatic collection: a business already in
+  // the queue result is skipped here and its Muse card stays.
+  const automatic = existing.filter((r) => r.requestId == null);
+  const queued = existing.filter((r) => r.requestId != null);
+  const byPlaceId = new Map(automatic.map((r) => [r.placeId, r]));
   const byPhone = new Map(
-    existing.filter((r) => r.phoneDigits).map((r) => [r.phoneDigits as string, r]),
+    automatic.filter((r) => r.phoneDigits).map((r) => [r.phoneDigits as string, r]),
   );
 
   const now = new Date();
@@ -229,8 +316,10 @@ async function saveLeads(
   let noSite = 0;
   let withMobile = 0;
   let kept = 0;
-  const seenPlace = new Set<string>();
-  const seenPhone = new Set<string>();
+  const seenPlace = new Set<string>(queued.map((r) => r.placeId));
+  const seenPhone = new Set<string>(
+    queued.filter((r) => r.phoneDigits).map((r) => r.phoneDigits as string),
+  );
 
   for (const lead of incoming) {
     if (seenPlace.has(lead.placeId)) continue;
@@ -729,12 +818,15 @@ async function collectFromOsm(
   });
   const keptLeads = ranked.slice(0, limit);
 
-  // A successful capture replaces whatever list was on screen: wipe the
-  // old rows first so the new capture is never blocked by dedupe and
-  // never mixes with the previous one. A failed capture (above) leaves
-  // the current list untouched.
+  // A successful capture replaces the previous automatic list: wipe
+  // the old automatic rows first so the new capture is never blocked
+  // by dedupe and never mixes with the previous one. A failed capture
+  // (above) leaves the current list untouched. Leads delivered by the
+  // Muse queue (request_id set) survive a capture; they leave on a
+  // new queue request, manual cleanup, or the next panel open/reload
+  // (resetCapture clears a finished queue result).
   const db = ctx.db<typeof schema>();
-  await db.delete(schema.leads);
+  await db.delete(schema.leads).where(isNull(schema.leads.requestId));
   const saved = await saveLeads(ctx, keptLeads, segment, cityInput, "osm");
   ctx.invalidateQueries();
 
@@ -770,6 +862,108 @@ async function collectFromOsm(
     state: await loadState(ctx),
   };
 }
+
+/* ------------------------------------------------------------------ */
+/* Fila de prospecção do Muse                                         */
+/*                                                                    */
+/* O usuário toca em "PROSPECTAR AGORA" (ou fala com o Chris) com     */
+/* nicho, cidade e os filtros marcados — só sem site próprio / só     */
+/* celular — que viajam no pedido para o agente respeitar.            */
+/* e o pedido cai em prospect_requests. O agente externo (o Muse,    */
+/* via cron) lista os pendentes, marca em andamento, prospecta         */
+/* negócios NORMAIS do nicho/cidade (sem foco em inauguração) e       */
+/* entrega até 20 leads, que aparecem nos mesmos cards da coleta      */
+/* automática com o selo de prospectado pelo Muse. Um pedido ativo   */
+/* por vez: criar um novo cancela o anterior e apaga os leads dele.   */
+/* Ao abrir/atualizar o painel, o resultado já entregue (concluído    */
+/* ou com erro) some para uma nova prospecção; pedido pendente ou     */
+/* em andamento NÃO some — continua na fila até entregar.             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The queue belongs to the panel owner and their Muse. Only a verified
+ * owner passes: the owner on the page, or their Muse acting from chat
+ * or a schedule (the runtime marks those `isOwner` with a delegate).
+ * A verified non-owner (shared guest, peer, on-behalf-of work) and any
+ * caller with no verified viewer at all are rejected — absence of
+ * identity is never treated as owner authorization, so nobody can
+ * submit to the queue, cancel the owner's result, or impersonate the
+ * agent delivering leads.
+ */
+function requireQueueOwner(ctx: Ctx): void {
+  if (!ctx.viewer || ctx.viewer.isOwner !== true) {
+    throw new Error(
+      "A fila de prospecção é só do dono do painel.",
+    );
+  }
+}
+
+/** Cancels every request still on screen and deletes its leads. */
+async function cancelQueue(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db.delete(schema.leads).where(isNotNull(schema.leads.requestId));
+  await db
+    .update(schema.prospectRequests)
+    .set({ status: "cancelled", updatedAt: new Date() })
+    .where(ne(schema.prospectRequests.status, "cancelled"));
+}
+
+/**
+ * Panel open/reload cleanup for the queue: a result that was already
+ * delivered (completed, or finished with error) disappears — its
+ * leads and its card — so the panel opens ready for a new
+ * prospecting. A request still pending or in progress is untouched:
+ * it stays in the queue and its list appears when delivered. The
+ * finished set is read first, so a request that completes while the
+ * panel is opening survives this cleanup and shows normally.
+ */
+async function clearFinishedQueueResult(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const finished = await db
+    .select({ id: schema.prospectRequests.id })
+    .from(schema.prospectRequests)
+    .where(inArray(schema.prospectRequests.status, ["completed", "error"]));
+  if (finished.length === 0) return;
+  await db.delete(schema.leads).where(
+    inArray(
+      schema.leads.requestId,
+      finished.map((row) => row.id),
+    ),
+  );
+  await db
+    .update(schema.prospectRequests)
+    .set({ status: "cancelled", updatedAt: new Date() })
+    .where(inArray(schema.prospectRequests.status, ["completed", "error"]));
+}
+
+async function getRequestRow(
+  ctx: Ctx,
+  requestId: number,
+): Promise<ProspectRequestRow> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.prospectRequests)
+    .where(eq(schema.prospectRequests.id, requestId))
+    .limit(1);
+  const row = rows[0];
+  if (!row) throw new Error(`Pedido ${requestId} não existe na fila.`);
+  if (row.status === "cancelled") {
+    throw new Error(
+      `Pedido ${requestId} foi substituído por um novo pedido ou limpo no painel.`,
+    );
+  }
+  return row;
+}
+
+const deliveredLeadSchema = z.object({
+  name: z.string().trim().min(1, "Cada lead precisa de um nome.").max(120),
+  address: z.string().trim().max(240).optional().default(""),
+  phone: z.string().trim().max(40).optional().default(""),
+  instagram: z.string().trim().max(200).optional().default(""),
+  website: z.string().trim().max(500).optional().default(""),
+  note: z.string().trim().max(300).optional().default(""),
+});
 
 /* ------------------------------------------------------------------ */
 /* Seção Criação: imagens para sites por fontes gratuitas SEM chave   */
@@ -868,10 +1062,9 @@ async function usedTodayCount(ctx: Ctx): Promise<number> {
   return rows[0]?.count ?? 0;
 }
 
-async function toCreation(
-  ctx: Ctx,
+function toCreation(
   row: typeof schema.creations.$inferSelect,
-): Promise<z.infer<typeof creationSchema>> {
+): z.infer<typeof creationSchema> {
   return {
     id: row.id,
     provider: row.provider,
@@ -880,7 +1073,13 @@ async function toCreation(
     style: row.style,
     format: row.format,
     prompt: row.prompt,
-    imageUrl: await ctx.blobs.getUrl(row.blobKey),
+    // A imagem mora no próprio banco (base64) e vai para a tela como
+    // data URL: mostrar, baixar e processar no aparelho funcionam sem
+    // nenhum serviço de arquivos de fora — era ele que impedia
+    // publicar o painel pelo Share link.
+    imageUrl: row.imageData
+      ? `data:${row.contentType};base64,${row.imageData}`
+      : "",
     contentType: row.contentType,
     transparent: row.transparent === 1,
     createdAt: row.createdAt.toISOString(),
@@ -889,6 +1088,10 @@ async function toCreation(
 
 async function loadCreationState(ctx: Ctx): Promise<CreationState> {
   const db = ctx.db<typeof schema>();
+  // Linhas antigas sem image_data apontam
+  // para arquivos que não existem mais depois da troca: limpa uma vez,
+  // em silêncio, para a galeria nunca mostrar card quebrado.
+  await db.delete(schema.creations).where(isNull(schema.creations.imageData));
   const settings = await loadSettings(ctx);
   const used = await usedTodayCount(ctx);
   const dailyLimit = settings.dailyImageLimit || DEFAULT_DAILY_LIMIT;
@@ -901,7 +1104,7 @@ async function loadCreationState(ctx: Ctx): Promise<CreationState> {
     dailyLimit,
     usedToday: used,
     remainingToday: Math.max(0, dailyLimit - used),
-    creations: await Promise.all(rows.map((row) => toCreation(ctx, row))),
+    creations: rows.map(toCreation),
   };
 }
 
@@ -912,6 +1115,16 @@ function base64ToBytes(base64: string): Uint8Array {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+/** Bytes -> base64 em pedaços (btoa direto estoura a pilha em imagem grande). */
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
 interface GeneratedImageBytes {
@@ -1167,7 +1380,7 @@ const generateImageResponse = z.object({
 export const Actions = {
   getState: defineAction({
     description:
-      "Returns the current capture's leads with approached and no-own-site counts.",
+      "Returns the leads on screen (automatic capture plus any Muse queue result) with counts and the current Muse prospecting queue request, if any; the panel polls this every few seconds while a request is pending or in progress.",
     request: z.object({}),
     response: stateResponse,
     async handler(ctx) {
@@ -1177,12 +1390,16 @@ export const Actions = {
 
   resetCapture: defineAction({
     description:
-      "Wipes every saved lead and approached mark from the database; the panel calls this once when the page opens or reloads so each session starts ready for a fresh capture.",
+      "Wipes the previous prospecting from the panel; the panel calls this when the page opens, reloads or is re-entered so it starts ready for a new prospecting. Already-delivered leads disappear (automatic capture and a completed/errored Muse queue result, card included), but a queue request still pending or in progress survives and its list appears when delivered.",
     request: z.object({}),
     response: stateResponse,
     async handler(ctx) {
+      // Page-open call: a non-owner/unverified viewer wipes nothing and
+      // just gets the empty state; only the owner resets the capture.
+      if (!ctx.viewer || ctx.viewer.isOwner !== true) return loadState(ctx);
       const db = ctx.db<typeof schema>();
-      await db.delete(schema.leads);
+      await db.delete(schema.leads).where(isNull(schema.leads.requestId));
+      await clearFinishedQueueResult(ctx);
       ctx.invalidateQueries();
       return loadState(ctx);
     },
@@ -1198,6 +1415,7 @@ export const Actions = {
     }),
     response: collectResponse,
     async handler(ctx, args) {
+      requireQueueOwner(ctx);
       // Panel limit is fixed at 20 leads per search (user decision).
       return collectFromOsm(ctx, args.segment, args.city, Math.min(args.limit, 20));
     },
@@ -1205,10 +1423,11 @@ export const Actions = {
 
   toggleApproached: defineAction({
     description:
-      "Marks or unmarks a lead as already approached within the current capture; cleared when the page reloads or a new capture replaces the list.",
+      "Marks or unmarks a lead as already approached; marks clear with the leads when the panel is opened or reloaded, ready for a new prospecting.",
     request: z.object({ leadId: z.number().int().positive(), approached: z.boolean() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      requireQueueOwner(ctx);
       const db = ctx.db<typeof schema>();
       await db
         .update(schema.leads)
@@ -1220,6 +1439,251 @@ export const Actions = {
         .where(eq(schema.leads.id, args.leadId));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  createProspectRequest: defineAction({
+    description:
+      "Queues a prospecting request for the Muse agent with a niche, city and the panel filters (onlyNoOwnSite, onlyMobile) the agent must respect when delivering normal businesses of that niche/city, no inauguration focus; replaces any previous request and its delivered leads, so only one request is active on screen at a time.",
+    request: z.object({
+      segment: z.string().trim().min(2, "Digite o nicho.").max(80),
+      city: z.string().trim().min(2, "Digite a cidade.").max(80),
+      onlyNoOwnSite: z.boolean().default(true),
+      onlyMobile: z.boolean().default(false),
+    }),
+    response: z.object({
+      request: prospectRequestSchema,
+      state: stateResponse,
+    }),
+    async handler(ctx, args) {
+      requireQueueOwner(ctx);
+      await cancelQueue(ctx);
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const [inserted] = await db
+        .insert(schema.prospectRequests)
+        .values({
+          segment: args.segment,
+          city: args.city,
+          onlyNoOwnSite: args.onlyNoOwnSite ? 1 : 0,
+          onlyMobile: args.onlyMobile ? 1 : 0,
+          status: "pending",
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+      if (!inserted) throw new Error("Não consegui enviar o pedido. Tente de novo.");
+      ctx.invalidateQueries();
+      return {
+        request: toProspectRequest(inserted, 0),
+        state: await loadState(ctx),
+      };
+    },
+  }),
+
+  listPendingProspectRequests: defineAction({
+    description:
+      "For the external Muse agent: lists prospecting queue requests still waiting or in progress (id, segment/niche, city, onlyNoOwnSite and onlyMobile filters to respect, status, createdAt), oldest first.",
+    request: z.object({}),
+    response: z.object({ requests: z.array(prospectRequestSchema) }),
+    async handler(ctx) {
+      requireQueueOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.prospectRequests)
+        .where(
+          inArray(schema.prospectRequests.status, ["pending", "in_progress"]),
+        )
+        .orderBy(asc(schema.prospectRequests.createdAt), asc(schema.prospectRequests.id));
+      return { requests: rows.map((row) => toProspectRequest(row, 0)) };
+    },
+  }),
+
+  startProspectRequest: defineAction({
+    description:
+      "For the external Muse agent: marks a pending prospecting queue request as in progress (idempotent if already in progress).",
+    request: z.object({ requestId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), request: prospectRequestSchema }),
+    async handler(ctx, args) {
+      requireQueueOwner(ctx);
+      const row = await getRequestRow(ctx, args.requestId);
+      if (row.status === "completed" || row.status === "error") {
+        throw new Error(
+          `Pedido ${args.requestId} já foi encerrado (${row.status}); não dá para voltar a andamento.`,
+        );
+      }
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const [updated] = await db
+        .update(schema.prospectRequests)
+        .set({
+          status: "in_progress",
+          startedAt: row.startedAt ?? now,
+          updatedAt: now,
+        })
+        .where(eq(schema.prospectRequests.id, row.id))
+        .returning();
+      ctx.invalidateQueries();
+      return { ok: true, request: toProspectRequest(updated ?? row, 0) };
+    },
+  }),
+
+  completeProspectRequest: defineAction({
+    description:
+      "For the external Muse agent: delivers the result of a prospecting queue request — up to 20 normal businesses of the requested niche/city, respecting the request's onlyNoOwnSite/onlyMobile filters, each with name and optional address, phone, instagram (handle or URL), website and note — marking the request completed so the leads appear on the panel cards with the Muse seal; they stay until a new request, manual cleanup, or the panel being opened/reloaded, which clears an already-delivered result for a new prospecting (a still-pending request is never cleared that way).",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      leads: z
+        .array(deliveredLeadSchema)
+        .max(20, "Máximo de 20 leads por pedido."),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      request: prospectRequestSchema,
+      leadCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      requireQueueOwner(ctx);
+      const row = await getRequestRow(ctx, args.requestId);
+      if (row.status === "completed") {
+        throw new Error(`Pedido ${args.requestId} já foi concluído e entregue.`);
+      }
+      if (row.status === "error") {
+        throw new Error(
+          `Pedido ${args.requestId} já foi marcado como erro; peça um novo pedido no painel.`,
+        );
+      }
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      // Re-delivery safety: no previous leads for this request remain.
+      await db
+        .delete(schema.leads)
+        .where(eq(schema.leads.requestId, row.id));
+
+      const seenPhone = new Set<string>();
+      const seenName = new Set<string>();
+      let leadCount = 0;
+      for (const [index, lead] of args.leads.entries()) {
+        const digits = lead.phone ? phoneDigits(lead.phone, lead.phone) : null;
+        const nameKey = lead.name
+          .toLowerCase()
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .trim();
+        if (seenName.has(nameKey)) continue;
+        if (digits && seenPhone.has(digits)) continue;
+        seenName.add(nameKey);
+        if (digits) seenPhone.add(digits);
+
+        const websiteRaw = lead.website ? ensureUrl(lead.website) : null;
+        const instagramUri =
+          (lead.instagram ? instagramUrl(lead.instagram) : null) ??
+          (websiteRaw && classifySite(websiteRaw) === "rede_social" &&
+          /instagram\.com/i.test(websiteRaw)
+            ? websiteRaw
+            : null);
+        const websiteUri = websiteRaw ?? instagramUri;
+        const siteType = classifySite(websiteUri);
+        const phoneType = classifyPhone(digits);
+        const mapsQuery = [lead.name, lead.address, row.city]
+          .filter(Boolean)
+          .join(", ");
+        await db.insert(schema.leads).values({
+          placeId: `muse:${row.id}:${index + 1}`,
+          name: lead.name,
+          address: lead.address || null,
+          phoneNational: formatPhoneNational(digits, lead.phone || null),
+          phoneDigits: digits,
+          phoneType,
+          websiteUri,
+          siteType,
+          rating: null,
+          ratingCount: null,
+          mapsUri: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapsQuery)}`,
+          segment: row.segment,
+          city: row.city,
+          source: "muse",
+          requestId: row.id,
+          note: lead.note || null,
+          openingHours: null,
+          instagramUri,
+          latitude: null,
+          longitude: null,
+          score: scoreLead({ siteType, phoneType, rating: null, ratingCount: null }),
+          approached: 0,
+          collectedAt: now,
+          updatedAt: now,
+        });
+        leadCount += 1;
+      }
+
+      const [updated] = await db
+        .update(schema.prospectRequests)
+        .set({
+          status: "completed",
+          errorMessage: null,
+          startedAt: row.startedAt ?? now,
+          completedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(schema.prospectRequests.id, row.id))
+        .returning();
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        request: toProspectRequest(updated ?? row, leadCount),
+        leadCount,
+      };
+    },
+  }),
+
+  failProspectRequest: defineAction({
+    description:
+      "For the external Muse agent: marks a prospecting queue request as error with a short message shown on the panel.",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      message: z
+        .string()
+        .trim()
+        .min(1, "Escreva uma mensagem curta do erro.")
+        .max(300),
+    }),
+    response: z.object({ ok: z.boolean(), request: prospectRequestSchema }),
+    async handler(ctx, args) {
+      requireQueueOwner(ctx);
+      const row = await getRequestRow(ctx, args.requestId);
+      if (row.status === "completed") {
+        throw new Error(`Pedido ${args.requestId} já foi concluído e entregue.`);
+      }
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const [updated] = await db
+        .update(schema.prospectRequests)
+        .set({
+          status: "error",
+          errorMessage: args.message,
+          startedAt: row.startedAt ?? now,
+          completedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(schema.prospectRequests.id, row.id))
+        .returning();
+      ctx.invalidateQueries();
+      return { ok: true, request: toProspectRequest(updated ?? row, 0) };
+    },
+  }),
+
+  clearProspectQueue: defineAction({
+    description:
+      "Cancels the current Muse prospecting queue request (pending, in progress, completed or error) and deletes its delivered leads from the panel; this is the manual cleanup for a queue result.",
+    request: z.object({}),
+    response: z.object({ ok: z.boolean(), state: stateResponse }),
+    async handler(ctx) {
+      requireQueueOwner(ctx);
+      await cancelQueue(ctx);
+      ctx.invalidateQueries();
+      return { ok: true, state: await loadState(ctx) };
     },
   }),
 
@@ -1396,15 +1860,10 @@ export const Actions = {
           "A fonte grátis devolveu uma imagem inválida e ela não foi salva. Tente gerar de novo.",
         );
       }
-      const extension =
-        contentType === "image/png"
-          ? "png"
-          : contentType === "image/webp"
-            ? "webp"
-            : "jpg";
-      const blobKey = `criacoes/${Date.now()}-${crypto.randomUUID()}.${extension}`;
-      await ctx.blobs.put(blobKey, bytes, { contentType });
-
+      // Salva direto no banco do espaço (base64), sem armazenamento
+      // externo. Logo depois, o aparelho comprime/redimensiona e troca
+      // pela versão leve via replaceCreationImage; se ele fechar antes,
+      // esta versão original continua válida na galeria.
       const db = ctx.db<typeof schema>();
       const [inserted] = await db
         .insert(schema.creations)
@@ -1415,14 +1874,13 @@ export const Actions = {
           style: args.style,
           format: args.format,
           prompt: args.prompt,
-          blobKey,
+          imageData: bytesToBase64(bytes),
           contentType,
           transparent: 0,
           createdAt: new Date(),
         })
         .returning();
       if (!inserted) {
-        await ctx.blobs.delete(blobKey).catch(() => undefined);
         return fail("A imagem gerou, mas não consegui salvar na galeria. Tente de novo.");
       }
 
@@ -1437,22 +1895,21 @@ export const Actions = {
           set: { count: sql`${schema.imageUsage.count} + 1`, updatedAt: new Date() },
         });
 
-      // Keep only the most recent creations (rows + blobs).
+      // Keep only the most recent creations.
       const all = await db
-        .select()
+        .select({ id: schema.creations.id })
         .from(schema.creations)
         .orderBy(asc(schema.creations.createdAt), asc(schema.creations.id));
       const excess = all.slice(0, Math.max(0, all.length - GALLERY_LIMIT));
       for (const old of excess) {
         await db.delete(schema.creations).where(eq(schema.creations.id, old.id));
-        await ctx.blobs.delete(old.blobKey).catch(() => undefined);
       }
 
       ctx.invalidateQueries();
       return {
         ok: true,
         error: null,
-        creation: await toCreation(ctx, inserted),
+        creation: toCreation(inserted),
         state: await loadCreationState(ctx),
       };
     },
@@ -1460,13 +1917,15 @@ export const Actions = {
 
   replaceCreationImage: defineAction({
     description:
-      "Replaces a gallery image with the version processed in the browser (background removed, transparent PNG), keeping the same gallery entry.",
+      "Replaces a gallery image with the version processed in the browser (compressed/resized, cropped to format, or background removed as transparent PNG), stored as base64 in the space's own database, keeping the same gallery entry.",
     request: z.object({
       creationId: z.number().int().positive(),
       dataBase64: z
         .string()
         .min(100, "A imagem processada veio vazia.")
-        .max(28_000_000, "A imagem processada ficou grande demais para salvar."),
+        // ~7,5 MB de imagem: o aparelho comprime antes de enviar, então
+        // o normal fica bem abaixo disso; o teto protege o banco.
+        .max(10_000_000, "A imagem processada ficou grande demais para salvar."),
       contentType: z.enum(["image/png", "image/jpeg", "image/webp"]),
       transparent: z.boolean(),
     }),
@@ -1474,54 +1933,39 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const rows = await db
-        .select()
+        .select({ id: schema.creations.id })
         .from(schema.creations)
         .where(eq(schema.creations.id, args.creationId))
         .limit(1);
       const row = rows[0];
       if (!row) throw new Error("Essa imagem não está mais na galeria.");
-      const bytes = base64ToBytes(args.dataBase64);
-      if (bytes.length === 0 || bytes.length > 15 * 1024 * 1024) {
+      const imageData = args.dataBase64.replace(/\s/g, "");
+      const approxBytes = Math.floor((imageData.length * 3) / 4);
+      if (approxBytes === 0 || approxBytes > 8 * 1024 * 1024) {
         throw new Error("A imagem processada ficou inválida e a original foi mantida.");
       }
-      const extension =
-        args.contentType === "image/png"
-          ? "png"
-          : args.contentType === "image/webp"
-            ? "webp"
-            : "jpg";
-      const blobKey = `criacoes/${Date.now()}-${crypto.randomUUID()}.${extension}`;
-      await ctx.blobs.put(blobKey, bytes, { contentType: args.contentType });
       await db
         .update(schema.creations)
         .set({
-          blobKey,
+          imageData,
           contentType: args.contentType,
           transparent: args.transparent ? 1 : 0,
         })
         .where(eq(schema.creations.id, row.id));
-      await ctx.blobs.delete(row.blobKey).catch(() => undefined);
       ctx.invalidateQueries();
       return loadCreationState(ctx);
     },
   }),
 
   deleteCreation: defineAction({
-    description: "Deletes one saved image from the Criação gallery, including its stored file.",
+    description: "Deletes one saved image from the Criação gallery.",
     request: z.object({ creationId: z.number().int().positive() }),
     response: creationStateResponse,
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.creations)
-        .where(eq(schema.creations.id, args.creationId))
-        .limit(1);
-      const row = rows[0];
-      if (row) {
-        await db.delete(schema.creations).where(eq(schema.creations.id, row.id));
-        await ctx.blobs.delete(row.blobKey).catch(() => undefined);
-      }
+      await db
+        .delete(schema.creations)
+        .where(eq(schema.creations.id, args.creationId));
       ctx.invalidateQueries();
       return loadCreationState(ctx);
     },

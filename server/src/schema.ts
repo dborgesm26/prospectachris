@@ -13,9 +13,13 @@ export const settings = sqliteTable("settings", {
 });
 
 /**
- * Imagens criadas na seção Criação. Os bytes ficam em ctx.blobs
- * (blob_key); aqui só os metadados. Sobrevivem a atualizar a página —
- * diferente dos leads. A galeria guarda as 60 mais recentes.
+ * Imagens criadas na seção Criação. Os bytes ficam no próprio banco do
+ * espaço, em base64 na coluna image_data (o cliente comprime/redimensiona
+ * no aparelho antes de salvar, então cada imagem fica leve). Nada de
+ * serviço de arquivos de fora: era ele que bloqueava publicar o
+ * painel pelo Share link. A integração antiga foi removida por
+ * completo (migração 0008). Sobrevivem a
+ * atualizar a página — diferente dos leads. Galeria: 60 mais recentes.
  */
 export const creations = sqliteTable("creations", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -25,7 +29,7 @@ export const creations = sqliteTable("creations", {
   style: text("style").notNull(),
   format: text("format").notNull(),
   prompt: text("prompt").notNull(),
-  blobKey: text("blob_key").notNull(),
+  imageData: text("image_data"),
   contentType: text("content_type").notNull(),
   transparent: integer("transparent").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
@@ -65,6 +69,43 @@ export const savedPrompts = sqliteTable("saved_prompts", {
     .$defaultFn(() => new Date()),
 });
 
+/**
+ * Fila de prospecção: ao tocar em "PROSPECTAR AGORA" (ou falar
+ * com o Chris), o painel grava um pedido aqui (nicho + cidade +
+ * filtros marcados). O
+ * agente externo (cron do Muse) lista os pendentes, marca em
+ * andamento e entrega os leads pela action de resultado — eles caem
+ * na tabela leads com source="muse" e request_id apontando pra cá.
+ * Um pedido ativo por vez na tela: um pedido novo cancela o anterior
+ * (status "cancelled") e apaga os leads dele. Ao abrir/atualizar o
+ * painel, o resultado já entregue (concluído ou com erro) some —
+ * leads e card — para uma nova prospecção; pedido pendente ou em
+ * andamento não some, continua na fila até entregar.
+ */
+export const prospectRequests = sqliteTable("prospect_requests", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  segment: text("segment").notNull(),
+  city: text("city").notNull(),
+  // Filtros marcados no painel ao apertar PROSPECTAR AGORA (ou falar
+  // com o Chris): viajam no pedido para o agente respeitar na entrega.
+  onlyNoOwnSite: integer("only_no_own_site").notNull().default(1),
+  onlyMobile: integer("only_mobile").notNull().default(0),
+  status: text("status", {
+    enum: ["pending", "in_progress", "completed", "error", "cancelled"],
+  })
+    .notNull()
+    .default("pending"),
+  errorMessage: text("error_message"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }),
+  completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 export const leads = sqliteTable("leads", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   placeId: text("place_id").notNull().unique(),
@@ -88,9 +129,16 @@ export const leads = sqliteTable("leads", {
   mapsUri: text("maps_uri"),
   segment: text("segment"),
   city: text("city"),
-  source: text("source", { enum: ["osm", "google"] })
+  source: text("source", { enum: ["osm", "google", "muse"] })
     .notNull()
     .default("google"),
+  // Leads entregues pela fila do Muse apontam para o pedido e
+  // carregam a observação do agente; leads da coleta automática têm
+  // request_id nulo. Ao abrir/atualizar a página, os leads já
+  // entregues somem (coleta e fila concluída); só um pedido ainda
+  // pendente/em andamento sobrevive à abertura.
+  requestId: integer("request_id"),
+  note: text("note"),
   openingHours: text("opening_hours"),
   instagramUri: text("instagram_uri"),
   latitude: real("latitude"),

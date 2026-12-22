@@ -55,9 +55,10 @@ const FIELDS = actionFields<typeof Actions>();
 /**
  * Set right before opening something that hides the page as part of
  * the task itself (photo picker, the Flow tab): returning from those
- * must NOT reset the panel to Prospectar, or the photo chosen in
- * Criação / the Flow notice would be lost. Leaving the panel for real
- * still always re-enters on Prospectar.
+ * must NOT reset the panel to Prospectar or clear the delivered
+ * leads, or the photo chosen in Criação / the Flow notice would be
+ * lost. Leaving the panel for real still always re-enters on
+ * Prospectar with the delivered leads cleared.
  */
 let suppressReentryResetUntil = 0;
 function suppressNextReentryReset() {
@@ -65,7 +66,7 @@ function suppressNextReentryReset() {
 }
 
 type Lead = ApiResponse<typeof api, "getState">["leads"][number];
-type PanelStatus = "PRONTO" | "COLETANDO" | "FALANDO" | "OUVINDO";
+type PanelStatus = "PRONTO" | "FALANDO" | "OUVINDO";
 
 const NICHES = [
   "Farmácia",
@@ -143,6 +144,35 @@ function openingHoursLabel(raw: string): string {
   };
   if (raw.trim() === "24/7") return "24 horas";
   return raw.replace(/\b(Mo|Tu|We|Th|Fr|Sa|Su|PH)\b/g, (day) => days[day] ?? day);
+}
+
+/**
+ * Voice always goes to the prospecting queue (the only path). If the
+ * user still says "pede pro Muse prospectar farmácia em Franca", the
+ * intent words are stripped before parsing niche/city.
+ */
+/** Visible name is always Chris: any stray mention in agent-delivered
+ * text (note, error) or in the echoed voice transcript renders as Chris. */
+function chrisText(text: string): string {
+  return text.replace(/\bmuse\b/gi, "Chris");
+}
+
+function stripQueueIntent(transcript: string): string {
+  return transcript
+    .replace(
+      /\b(pede|pedir|manda|mandar|fala|avisa)?\s*(pro|pra o|para o|pra|para)?\s*muse\b/gi,
+      " ",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** "22/12 às 14:32" for queue request/delivery times. */
+function formatQueueTime(iso: string): string {
+  const date = new Date(iso);
+  const day = date.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" });
+  const time = date.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  return `${day} às ${time}`;
 }
 
 function outreachMessage(lead: Lead): string {
@@ -414,13 +444,13 @@ function preloadChrisPhrases() {
 /**
  * The panel character (user-supplied portrait, white background removed),
  * standing over a soft gold glow. Idle: gentle breathing/float. Talking,
- * listening or collecting: a slightly stronger pulse and brighter glow —
+ * listening: a slightly stronger pulse and brighter glow —
  * no face warp. Tapping Chris is the voice command: he greets out loud,
  * then listens for "nicho em cidade". Tapping again while he speaks or
  * listens interrupts him.
  */
 function Character({ status, onTap }: { status: PanelStatus; onTap: () => void }) {
-  const active = status === "COLETANDO" || status === "FALANDO";
+  const active = status === "FALANDO";
   const listening = status === "OUVINDO";
   const busy = status === "FALANDO" || listening;
   return (
@@ -430,9 +460,7 @@ function Character({ status, onTap }: { status: PanelStatus; onTap: () => void }
       aria-label={
         busy
           ? "Tocar no Chris para parar de falar ou ouvir"
-          : status === "COLETANDO"
-            ? "Coleta em andamento; tocar no Chris silencia a voz dele sem cancelar a captura"
-            : "Tocar no Chris para falar o nicho e a cidade"
+          : "Tocar no Chris para falar o nicho e a cidade"
       }
       className="relative mx-auto block w-fit max-w-full cursor-pointer rounded-[2rem] outline-none transition-transform duration-150 focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-4 focus-visible:ring-offset-[var(--bg)] active:scale-[0.97]"
     >
@@ -1926,6 +1954,52 @@ async function cropBlobToFormat(blob: Blob, format: ImageFormat): Promise<Blob> 
   }
 }
 
+/**
+ * Comprime/redimensiona a imagem gerada no aparelho antes de salvar a
+ * versão final: a galeria mora no próprio banco do painel (base64, sem
+ * serviço de arquivos de fora — era ele que bloqueava publicar o painel),
+ * então cada imagem precisa ficar leve. Foto vira JPEG de até 1280px;
+ * PNG transparente (fundo removido) fica PNG de até 1024px. Se a versão
+ * comprimida não ficar menor que a original, a original é mantida.
+ */
+async function compressBlobForGallery(
+  blob: Blob,
+  transparent: boolean,
+): Promise<{ blob: Blob; contentType: "image/png" | "image/jpeg" | "image/webp" }> {
+  const originalType =
+    blob.type === "image/png" || blob.type === "image/webp"
+      ? blob.type
+      : "image/jpeg";
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const maxSide = transparent ? 1024 : 1280;
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("canvas indisponível");
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    const compressed = await new Promise<Blob | null>((resolve) =>
+      transparent
+        ? canvas.toBlob(resolve, "image/png")
+        : canvas.toBlob(resolve, "image/jpeg", 0.87),
+    );
+    if (!compressed || compressed.size === 0) throw new Error("compressão vazia");
+    if (compressed.size >= blob.size && scale === 1) {
+      return { blob, contentType: originalType };
+    }
+    return {
+      blob: compressed,
+      contentType: transparent ? "image/png" : "image/jpeg",
+    };
+  } finally {
+    bitmap.close();
+  }
+}
+
 function CriacaoSection({
   form,
   onFormChange,
@@ -2051,12 +2125,15 @@ function CriacaoSection({
   };
 
   /**
-   * Pós-processamento no aparelho depois de gerar:
+   * Pós-processamento no aparelho depois de gerar (sempre roda):
    * - Uma das fontes grátis só entrega imagem quadrada; quando ela é a
    *   que responde e o formato escolhido não é quadrado, recorta o
    *   centro para o formato certo antes de mostrar na galeria.
    * - Com "Remover fundo" ligado, remove o fundo e troca o arquivo da
    *   galeria pelo PNG transparente.
+   * - Comprime/redimensiona a versão final, porque a galeria mora no
+   *   próprio banco do painel (sem serviço de arquivos de fora, para o painel
+   *   poder ser publicado/compartilhado) e cada imagem precisa ser leve.
    * Se o processamento falhar, a imagem original fica na galeria e o
    * aviso explica — a geração nunca se perde.
    */
@@ -2068,7 +2145,9 @@ function CriacaoSection({
     setProcessing(
       opts.removeBackground
         ? "Removendo o fundo da imagem…"
-        : "Ajustando a imagem para o formato escolhido…",
+        : needsCrop
+          ? "Ajustando a imagem para o formato escolhido…"
+          : "Salvando a imagem na galeria…",
     );
     try {
       const response = await fetch(creation.imageUrl);
@@ -2085,11 +2164,15 @@ function CriacaoSection({
         blob = removed.blob;
         engine = removed.engine;
       }
+      const compressed = await compressBlobForGallery(
+        blob,
+        opts.removeBackground,
+      );
       setProcessing("Salvando a imagem final na galeria…");
       await api.replaceCreationImage({
         creationId: creation.id,
-        dataBase64: await blobToBase64(blob),
-        contentType: opts.removeBackground ? "image/png" : "image/jpeg",
+        dataBase64: await blobToBase64(compressed.blob),
+        contentType: compressed.contentType,
         transparent: opts.removeBackground,
       });
       invalidate();
@@ -2141,24 +2224,20 @@ function CriacaoSection({
       setGenerateError(null);
       const needsCrop =
         result.creation.provider === "ovh" && args.format !== "1:1";
-      if (args.removeBackground || needsCrop) {
-        setGenerateNotice(
-          args.removeBackground
-            ? `Imagem criada (${result.state.usedToday} de ${result.state.dailyLimit} hoje). Agora vou remover o fundo…`
-            : `Imagem criada (${result.state.usedToday} de ${result.state.dailyLimit} hoje). Ajustando o formato…`,
-        );
-        void processCreation(result.creation, {
-          removeBackground: args.removeBackground,
-          format: args.format,
-        });
-        return;
-      }
+      // Sempre pós-processa no aparelho (recorte quando preciso, fundo
+      // removido quando ligado e compressão para a galeria ficar leve
+      // no banco do painel); o aviso final confirma o salvamento.
       setGenerateNotice(
-        `Imagem criada e salva na galeria ✓ ${result.state.usedToday} de ${result.state.dailyLimit} imagens hoje.`,
+        args.removeBackground
+          ? `Imagem criada (${result.state.usedToday} de ${result.state.dailyLimit} hoje). Agora vou remover o fundo…`
+          : needsCrop
+            ? `Imagem criada (${result.state.usedToday} de ${result.state.dailyLimit} hoje). Ajustando o formato…`
+            : `Imagem criada (${result.state.usedToday} de ${result.state.dailyLimit} hoje). Salvando na galeria…`,
       );
-      window.setTimeout(() => {
-        galleryRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }, 80);
+      void processCreation(result.creation, {
+        removeBackground: args.removeBackground,
+        format: args.format,
+      });
     },
     onError: (error) => {
       setGenerateStartedAt(null);
@@ -2998,11 +3077,13 @@ function useClock() {
 
 export function App() {
   const queryClient = useQueryClient();
-  // Every page open/reload starts clean: wipe the previous capture from
-  // the database before loading state, so the panel opens with an empty
-  // list ready for a new capture. Leads then stay on screen for the
-  // whole session until the page is refreshed or a new capture replaces
-  // them.
+  // Every page open/reload starts ready for a new prospecting: wipe
+  // the already-delivered leads (automatic capture and a finished
+  // queue result, card included) before loading state, so no old list
+  // flashes on screen. A queue request still pending or in progress
+  // survives the wipe and its list appears when delivered. Leads then
+  // stay on screen for the whole session — switching sections never
+  // clears them; only opening/reloading/re-entering does.
   const [sessionReady, setSessionReady] = useState(false);
   const resetDone = useRef(false);
   useEffect(() => {
@@ -3017,12 +3098,20 @@ export function App() {
     queryKey: ["state"],
     queryFn: () => api.getState({}),
     enabled: sessionReady,
+    // Fila do Chris: enquanto o pedido está pendente ou em andamento,
+    // consulta o estado a cada poucos segundos para a lista aparecer
+    // sozinha quando for entregue — sem atualizar a página.
+    refetchInterval: (query) => {
+      const queue = query.state.data?.queue;
+      return queue && (queue.status === "pending" || queue.status === "in_progress")
+        ? 4000
+        : false;
+    },
   });
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["state"] });
 
   const [segment, setSegment] = useState("");
   const [city, setCity] = useState("");
-  const [limit] = useState<20>(20);
   const [onlyNoOwnSite, setOnlyNoOwnSite] = useState(true);
   const [onlyMobile, setOnlyMobile] = useState(false);
   const [status, setStatus] = useState<PanelStatus>("PRONTO");
@@ -3077,73 +3166,67 @@ export function App() {
     }, 900);
   };
 
-  const collect = useMutation({
-    mutationFn: (args: { segment: string; city: string; limit: 20 | 40 | 60 }) =>
-      api.collectLeads(args),
-    onSuccess: (result, args) => {
+  /**
+   * Fila do Chris: grava o pedido no banco do espaço (nicho, cidade e
+   * os filtros marcados) e o painel passa a consultar o estado
+   * sozinho; quando a lista for entregue, os leads aparecem nos cards
+   * com o selo. Um pedido novo substitui o anterior (pendente ou
+   * resultado) — regra do servidor. É o único caminho de prospecção:
+   * botão PROSPECTAR AGORA e voz caem aqui.
+   */
+  const createQueue = useMutation({
+    mutationFn: (args: {
+      segment: string;
+      city: string;
+      onlyNoOwnSite: boolean;
+      onlyMobile: boolean;
+    }) => api.createProspectRequest(args),
+    onSuccess: (_result, args) => {
       invalidate();
-      stopWords();
-      if (!result.ok) {
-        setStatus("PRONTO");
-        setGiantWord("ATENÇÃO");
-        setError(result.error);
-        // Caption only: there is no recorded phrase for a failed collection.
-        setChrisLine("Não consegui coletar. Confira o aviso no painel.");
-        if (sectionRef.current === "prospectar") playChrisPhrase("erro-coleta");
-        return;
-      }
       setError(null);
-      // Counts, niche and city live in the caption/notice/giant word —
-      // never spoken by another voice. Only the fixed recorded
-      // "achei-leads"/"nenhum-lead" phrase plays out loud.
-      const summary = `Coleta concluída. Capturei ${result.found} negócios de ${args.segment} em ${args.city}. ${result.noSite} sem site próprio. ${result.withMobile} com celular.`;
-      setChrisLine(summary);
-      setNotice(
-        `${result.found} leads capturados nesta busca · ${result.noSite} sem site próprio · ${result.withMobile} com celular${result.warning ? ` — ${result.warning}` : ""}`,
+      setNotice(null);
+      setChrisLine(
+        `Pedido enviado — o Chris vai prospectar ${args.segment} em ${args.city} e a lista aparece aqui.`,
       );
-      // Finished while the user is in another section: keep the summary
-      // waiting in Prospectar, but never speak outside it.
-      if (sectionRef.current !== "prospectar") {
-        setStatus("PRONTO");
-        setGiantWord("PRONTO");
-        return;
-      }
-      setStatus("FALANDO");
-      cycleWords(
-        result.found > 0 ? ["ACHEI", String(result.found), "LEADS"] : ["NENHUM", "LEAD"],
-      );
-      playChrisPhrase(
-        result.found > 0 ? "achei-leads" : "nenhum-lead",
-        () => {
-          stopWords();
+      if (sectionRef.current === "prospectar") {
+        setStatus("FALANDO");
+        setGiantWord("FILA");
+        playChrisPhrase("prospectando", () => {
           setStatus("PRONTO");
           setGiantWord("PRONTO");
-        },
-        { captionBeatMs: 2700 },
-      );
+        });
+      }
     },
     onError: () => {
-      stopWords();
-      setChrisLine(null);
-      setStatus("PRONTO");
-      setGiantWord("ATENÇÃO");
-      setError("A coleta falhou no caminho. Confira a conexão e tente de novo.");
+      setError("Não consegui enviar o pedido. Confira a conexão e tente de novo.");
     },
   });
 
-  const startCollect = (seg: string, cid: string, opts?: { fromVoice?: boolean; line?: string }) => {
+  const clearQueue = useMutation({
+    mutationFn: () => api.clearProspectQueue({}),
+    onSuccess: () => {
+      invalidate();
+      setNotice(null);
+      setChrisLine(null);
+    },
+    onError: () => setError("Não consegui limpar o pedido. Tente de novo."),
+  });
+
+  const startQueue = (
+    seg: string,
+    cid: string,
+    opts?: { fromVoice?: boolean; line?: string },
+  ) => {
     const s = seg.trim();
     const c = cid.trim();
     if (!s || !c) {
-      setFormError("Preencha o segmento e a cidade para prospectar.");
+      setFormError("Preencha o nicho e a cidade para prospectar.");
       return;
     }
     setFormError(null);
     setError(null);
     setNotice(null);
     if (!opts?.fromVoice) {
-      // Manual start while Chris is greeting/listening: end the voice
-      // round so recognition never fires a second capture mid-search.
       greetingToken.current += 1;
       try {
         recognitionRef.current?.abort?.();
@@ -3152,15 +3235,77 @@ export function App() {
       }
       recognitionRef.current = null;
     }
-    // Niche/city on screen only; out loud, just the fixed recorded
-    // recorded "prospectando" phrase. The search fires immediately,
-    // in parallel — it never waits for the audio to finish.
-    setChrisLine(opts?.line ?? `Prospectando ${s} em ${c}…`);
-    setStatus("COLETANDO");
-    cycleWords(["BUSCA", "SEGMENTO", "AGORA", s.toUpperCase(), c.toUpperCase()]);
-    playChrisPhrase("prospectando");
-    collect.mutate({ segment: s, city: c, limit });
+    if (opts?.line) setChrisLine(opts.line);
+    createQueue.mutate({
+      segment: s,
+      city: c,
+      onlyNoOwnSite,
+      onlyMobile,
+    });
   };
+
+  // Queue transitions observed while the panel is open: the result
+  // (or error) announces itself in the caption/giant word and, in the
+  // Prospectar section, with the recorded phrase — never on first
+  // load (a finished result is cleared on open; a pending one simply
+  // shows its queue card until it delivers).
+  const queue = data?.queue ?? null;
+  const prevQueueRef = useRef<{ id: number; status: string } | null>(null);
+  useEffect(() => {
+    const prev = prevQueueRef.current;
+    prevQueueRef.current = queue ? { id: queue.id, status: queue.status } : null;
+    if (!queue || !prev || prev.id !== queue.id || prev.status === queue.status) {
+      return;
+    }
+    const wasActive = prev.status === "pending" || prev.status === "in_progress";
+    if (!wasActive) return;
+    if (queue.status === "in_progress") {
+      setChrisLine(
+        `O Chris está prospectando ${queue.segment} em ${queue.city} pra você…`,
+      );
+      return;
+    }
+    if (queue.status === "error") {
+      setChrisLine(
+        `O Chris não conseguiu prospectar ${queue.segment} em ${queue.city} dessa vez.`,
+      );
+      if (sectionRef.current === "prospectar") {
+        stopWords();
+        setStatus("PRONTO");
+        setGiantWord("ATENÇÃO");
+      }
+      return;
+    }
+    if (queue.status === "completed") {
+      const summary =
+        queue.leadCount > 0
+          ? `O Chris prospectou ${queue.segment} em ${queue.city} e achou ${queue.leadCount} leads. Dá uma olhada.`
+          : `O Chris prospectou ${queue.segment} em ${queue.city}, mas não achou leads dessa vez.`;
+      setChrisLine(summary);
+      setNotice(
+        queue.leadCount > 0
+          ? `${queue.leadCount} leads prospectados pelo Chris · ${queue.segment} em ${queue.city}`
+          : null,
+      );
+      if (sectionRef.current !== "prospectar") return;
+      setStatus("FALANDO");
+      cycleWords(
+        queue.leadCount > 0
+          ? ["ACHEI", String(queue.leadCount), "LEADS"]
+          : ["NENHUM", "LEAD"],
+      );
+      playChrisPhrase(
+        queue.leadCount > 0 ? "achei-leads" : "nenhum-lead",
+        () => {
+          stopWords();
+          setStatus("PRONTO");
+          setGiantWord("PRONTO");
+        },
+        { captionBeatMs: 2700 },
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queue?.id, queue?.status]);
 
   const toggleApproached = useMutation({
     mutationFn: (args: { leadId: number; approached: boolean }) => api.toggleApproached(args),
@@ -3285,15 +3430,18 @@ export function App() {
     };
 
     const processHeard = (transcript: string) => {
-      const { command } = bestVoiceCommand([transcript], expect);
+      // Voice always queues the request; a spoken "pede pro Muse
+      // prospectar" prefix is stripped before parsing niche/city.
+      const cleaned = stripQueueIntent(transcript);
+      const { command } = bestVoiceCommand([cleaned], expect);
       const seg = command.segment ?? partial.segment;
       const cid = command.city ?? partial.city;
       if (seg && cid) {
         setSegment(seg);
         setCity(cid);
-        startCollect(seg, cid, {
+        startQueue(seg, cid, {
           fromVoice: true,
-          line: `Ouvi: “${transcript}” — Capturando ${seg} em ${cid}…`,
+          line: `Ouvi: “${chrisText(transcript)}” — O Chris vai prospectar ${seg} em ${cid}…`,
         });
         return;
       }
@@ -3321,7 +3469,7 @@ export function App() {
         return;
       }
       if (attempt < 1) {
-        const ask = `Ouvi: “${transcript}”. ${NAO_OUVI_LINE}`;
+        const ask = `Ouvi: “${chrisText(transcript)}”. ${NAO_OUVI_LINE}`;
         setStatus("FALANDO");
         setGiantWord("DE NOVO?");
         setChrisLine(ask);
@@ -3330,7 +3478,7 @@ export function App() {
         );
       } else {
         endVoice(
-          `Ouvi: “${transcript}”, mas não entendi. Toque em mim para tentar de novo ou digita o nicho e a cidade.`,
+          `Ouvi: “${chrisText(transcript)}”, mas não entendi. Toque em mim para tentar de novo ou digita o nicho e a cidade.`,
         );
       }
     };
@@ -3355,10 +3503,10 @@ export function App() {
         handled = true;
         recognitionRef.current = null;
         const { transcript } = bestVoiceCommand(finals, expect);
-        setChrisLine(`Ouvi: “${transcript}”`);
+        setChrisLine(`Ouvi: “${chrisText(transcript)}”`);
         processHeard(transcript);
       } else if (interim.trim()) {
-        setChrisLine(`Ouvi: “${interim.trim()}”`);
+        setChrisLine(`Ouvi: “${chrisText(interim.trim())}”`);
       }
     };
     rec.onerror = (event) => {
@@ -3432,15 +3580,11 @@ export function App() {
 
   /**
    * Tapping Chris is the voice command. Idle: he greets out loud, then
-   * listens. Speaking/listening: the tap interrupts him. Collecting:
-   * the tap only silences the phrase playing (e.g. "prospectando") —
-   * it never cancels a capture in progress.
+   * listens for niche and city and queues the request. Speaking or
+   * listening: the tap interrupts him; it never cancels a queued
+   * request.
    */
   const tapChris = () => {
-    if (collect.isPending || status === "COLETANDO") {
-      stopChrisPhrase();
-      return;
-    }
     if (status === "FALANDO" || status === "OUVINDO") {
       interruptChris();
       return;
@@ -3479,13 +3623,16 @@ export function App() {
       }
       recognitionRef.current = null;
       stopChrisPhrase();
-      if (!collect.isPending && status !== "COLETANDO") {
+      {
         stopWords();
         setStatus("PRONTO");
         setGiantWord("PRONTO");
         // Keep a finished capture's summary waiting; drop stale voice lines.
         setChrisLine((line) =>
-          line?.startsWith("Coleta concluída") ? line : null,
+          line?.startsWith("O Chris prospectou") ||
+          line?.startsWith("Pedido enviado")
+          ? line
+          : null,
         );
       }
     }
@@ -3510,10 +3657,13 @@ export function App() {
    * Prospectar on every re-entry signal: a persisted `pageshow`
    * (cache restore) and the page becoming visible again after being
    * hidden (left the panel / switched app / locked the screen).
-   * Fields, filters, captured leads and the prompt form all stay
-   * exactly as they were — only the visible section resets, any
-   * phrase/listening stops, and a capture already running is never
-   * cancelled.
+   * Re-entry counts as opening the panel, so it also runs the same
+   * cleanup as a reload: already-delivered leads (and the finished
+   * queue card) disappear for a new prospecting, while a request
+   * still pending or in progress stays in the queue. Fields, filters
+   * and the prompt form stay exactly as they were, any
+   * phrase/listening stops, and a running request is never cancelled.
+   * Switching sections inside the open panel never clears anything.
    */
   const wasHiddenRef = useRef(false);
   useEffect(() => {
@@ -3528,14 +3678,53 @@ export function App() {
       stopChrisPhrase();
       sectionRef.current = "prospectar";
       setSection("prospectar");
-      if (!collect.isPending && status !== "COLETANDO") {
+      {
         stopWords();
         setStatus("PRONTO");
         setGiantWord("PRONTO");
+        // The delivered result is gone on re-entry, so its summary
+        // goes too; a still-queued request keeps its "Pedido
+        // enviado" line.
+        setNotice(null);
         setChrisLine((line) =>
-          line?.startsWith("Coleta concluída") ? line : null,
+          line?.startsWith("Pedido enviado") ? line : null,
         );
       }
+      // Same cleanup as opening/reloading, without flashing the old
+      // list on return: drop the delivered leads/finished card from
+      // the screen now (a pending/in-progress request and only its
+      // own rows stay), then wipe them on the server and refetch.
+      const current =
+        queryClient.getQueryData<ApiResponse<typeof api, "getState">>([
+          "state",
+        ]);
+      if (current) {
+        const activeQueue =
+          current.queue &&
+          (current.queue.status === "pending" ||
+            current.queue.status === "in_progress")
+            ? current.queue
+            : null;
+        const keptLeads = activeQueue
+          ? current.leads.filter((lead) => lead.requestId === activeQueue.id)
+          : [];
+        queryClient.setQueryData(["state"], {
+          ...current,
+          leads: keptLeads,
+          totalLeads: keptLeads.length,
+          approachedCount: keptLeads.filter((lead) => lead.approached).length,
+          noSiteCount: keptLeads.filter(
+            (lead) => lead.siteType !== "site_proprio",
+          ).length,
+          queue: activeQueue,
+        });
+      }
+      api
+        .resetCapture({})
+        .catch(() => undefined)
+        .finally(() => {
+          void queryClient.invalidateQueries({ queryKey: ["state"] });
+        });
       window.scrollTo(0, 0);
     };
     const onVisibilityChange = () => {
@@ -3561,7 +3750,7 @@ export function App() {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pageshow", onPageShow);
     };
-  }, [collect.isPending, status]);
+  }, [status]);
 
   // Fresh load: start on Prospectar and ignore/clear any stale section
   // marker an older build or the shell might have left behind (hash or
@@ -3637,6 +3826,10 @@ export function App() {
   const { visibleLeads, filtersHidAll } = useMemo(() => {
     const leads = data?.leads ?? [];
     const filtered = leads.filter((lead) => {
+      // Leads delivered by the queue always show: they are the
+      // list the user asked for, filters only shape the automatic
+      // capture.
+      if (lead.origin === "muse") return true;
       if (onlyNoOwnSite && lead.siteType === "site_proprio") return false;
       if (onlyMobile && lead.phoneType !== "celular") return false;
       return true;
@@ -3717,7 +3910,7 @@ export function App() {
         <div key="prospectar" className="section-in">
         <div className="mt-2 grid min-w-0 items-start gap-5 xl:grid-cols-[minmax(360px,5fr)_minmax(0,7fr)] xl:gap-8 [@media(orientation:landscape)_and_(max-height:500px)_and_(min-width:640px)]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
         {/* Character + giant word */}
-        <section aria-label="Prospecta Chris, painel de coleta" className="min-w-0 pt-2 xl:sticky xl:top-6">
+        <section aria-label="Prospecta Chris, painel de prospecção" className="min-w-0 pt-2 xl:sticky xl:top-6">
           <Character status={status} onTap={tapChris} />
           <p
             key={giantWord}
@@ -3730,7 +3923,7 @@ export function App() {
             PROSPECTA CHRIS
           </p>
           <p className="font-tech mt-1 text-center text-xs uppercase tracking-[0.18em] text-[var(--faint)] sm:tracking-[0.3em]">
-            Coleta automática de leads
+            Prospecção feita pelo Chris
           </p>
           {chrisLine ? (
             <p
@@ -3753,7 +3946,7 @@ export function App() {
         {data && data.totalLeads > 0 && (
           <section aria-label="Resumo dos leads" className="mb-5 grid grid-cols-3 gap-2 text-center">
             {[
-              { label: "Leads da captura", value: data.totalLeads },
+              { label: "Leads na tela", value: data.totalLeads },
               { label: "Sem site próprio", value: data.noSiteCount },
               { label: "Já abordados", value: data.approachedCount },
             ].map((item) => (
@@ -3766,7 +3959,7 @@ export function App() {
         )}
 
         {/* Search form */}
-        <section aria-label="Nova coleta" className="hud-frame min-w-0 p-3 min-[400px]:p-4 sm:p-5">
+        <section aria-label="Nova prospecção" className="hud-frame min-w-0 p-3 min-[400px]:p-4 sm:p-5">
           <div className="flex flex-wrap gap-2">
             {NICHES.map((niche) => (
               <button
@@ -3793,12 +3986,12 @@ export function App() {
               <input
                 id="segmento"
                 ref={segmentInputRef}
-                {...FIELDS.collectLeads.segment}
+                {...FIELDS.createProspectRequest.segment}
                 value={segment}
                 onChange={(e) => setSegment(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !collect.isPending)
-                    startCollect(segment, city);
+                  if (e.key === "Enter" && !createQueue.isPending)
+                    startQueue(segment, city);
                 }}
                 placeholder="Ex.: farmácia"
                 className="mt-1 w-full min-w-0 rounded-xl border border-[var(--border)] bg-[var(--surface2)] px-4 text-base sm:text-lg text-[var(--text)] placeholder:text-[var(--faint)]"
@@ -3810,12 +4003,12 @@ export function App() {
               </label>
               <input
                 id="cidade"
-                {...FIELDS.collectLeads.city}
+                {...FIELDS.createProspectRequest.city}
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !collect.isPending)
-                    startCollect(segment, city);
+                  if (e.key === "Enter" && !createQueue.isPending)
+                    startQueue(segment, city);
                 }}
                 placeholder="Ex.: Guarulhos/SP"
                 className="mt-1 w-full min-w-0 rounded-xl border border-[var(--border)] bg-[var(--surface2)] px-4 text-base sm:text-lg text-[var(--text)] placeholder:text-[var(--faint)]"
@@ -3854,18 +4047,86 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => startCollect(segment, city)}
-            disabled={collect.isPending}
+            onClick={() => startQueue(segment, city)}
+            disabled={createQueue.isPending}
             className="font-orbitron mt-4 min-h-14 w-full rounded-xl bg-[var(--accent)] px-4 text-[clamp(1rem,4.5vw,1.25rem)] font-black tracking-wider text-[var(--on-accent)] shadow-[0_0_24px_rgba(245,185,66,0.35)] transition-opacity disabled:opacity-50"
           >
-            {collect.isPending ? "COLETANDO…" : "PROSPECTAR AGORA"}
+            {createQueue.isPending ? "ENVIANDO PEDIDO…" : "PROSPECTAR AGORA"}
           </button>
-          <p className="mt-3 text-sm text-[var(--dim)]">
-            Toque no Chris e fale o nicho e a cidade. Cada busca captura até 20 leads e pode
-            levar até um minuto. Ao atualizar a página, a lista limpa sozinha para uma nova
-            captura.
+          <p className="mt-3 text-sm leading-snug text-[var(--dim)]">
+            Toque no Chris e fale o nicho e a cidade, ou preencha os campos e aperte
+            PROSPECTAR AGORA. O Chris prospecta pra você e a lista aparece aqui em alguns
+            minutos. Ao abrir ou atualizar o painel, os leads já prospectados somem para
+            uma nova prospecção — mas um pedido ainda na fila continua, e a lista aparece
+            quando ficar pronta.
           </p>
         </section>
+
+        {/* Fila do Chris: estado do pedido, sempre um por vez */}
+        {queue && (
+          <section
+            aria-label="Fila de prospecção do Chris"
+            className="hud-frame mt-4 min-w-0 p-4"
+          >
+            <p className="font-orbitron flex items-center gap-2 text-sm font-bold tracking-wider text-[var(--accent-bright)]">
+              {(queue.status === "pending" || queue.status === "in_progress") && (
+                <span
+                  aria-hidden="true"
+                  className="pulse-dot inline-block h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--accent)]"
+                />
+              )}
+              {queue.status === "pending" && "PEDIDO NA FILA"}
+              {queue.status === "in_progress" && "CHRIS PROSPECTANDO"}
+              {queue.status === "completed" && "PROSPECTADO PELO CHRIS"}
+              {queue.status === "error" && "PEDIDO COM ERRO"}
+            </p>
+            <p role="status" className="mt-2 text-lg font-semibold leading-snug text-[var(--text)]">
+              {queue.status === "pending" &&
+                "Pedido enviado — o Chris vai prospectar e a lista aparece aqui."}
+              {queue.status === "in_progress" &&
+                "O Chris está prospectando pra você — a lista aparece aqui quando ficar pronta."}
+              {queue.status === "completed" &&
+                (queue.leadCount > 0
+                  ? `${queue.leadCount} ${queue.leadCount === 1 ? "lead prospectado" : "leads prospectados"} pelo Chris, nos cards abaixo.`
+                  : "O Chris prospectou e não achou leads dessa vez. Tente outro nicho ou cidade.")}
+              {queue.status === "error" &&
+                (queue.errorMessage
+                  ? chrisText(queue.errorMessage)
+                  : "O Chris não conseguiu prospectar dessa vez. Tente pedir de novo.")}
+            </p>
+            <p className="font-tech mt-2 break-words text-xs uppercase tracking-wider text-[var(--dim)]">
+              {queue.segment} em {queue.city} · pedido {formatQueueTime(queue.createdAt)}
+              {queue.onlyNoOwnSite ? " · só sem site próprio" : ""}
+              {queue.onlyMobile ? " · só celular" : ""}
+              {queue.status === "in_progress" && queue.startedAt
+                ? ` · começou ${formatQueueTime(queue.startedAt)}`
+                : ""}
+              {queue.status === "completed" && queue.completedAt
+                ? ` · entregue ${formatQueueTime(queue.completedAt)}`
+                : ""}
+            </p>
+            {(queue.status === "pending" || queue.status === "in_progress") && (
+              <p className="mt-2 text-sm leading-snug text-[var(--dim)]">
+                Pode trocar de seção ou fechar e voltar: o pedido continua na fila e a
+                lista aparece aqui sozinha. Pedir de novo substitui este pedido.
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={() => clearQueue.mutate()}
+              disabled={clearQueue.isPending}
+              className="mt-3 min-h-11 rounded-xl border border-[var(--border)] px-5 text-base font-bold text-[var(--dim)] transition-opacity disabled:opacity-50"
+            >
+              {clearQueue.isPending
+                ? "Limpando…"
+                : queue.status === "pending" || queue.status === "in_progress"
+                  ? "Cancelar pedido"
+                  : queue.status === "completed"
+                    ? "Limpar resultado"
+                    : "Limpar aviso"}
+            </button>
+          </section>
+        )}
         </div>
         </div>
 
@@ -3885,7 +4146,7 @@ export function App() {
         {state.isError && (
           <div className="hud-frame mt-4 p-4">
             <p className="text-lg font-semibold text-[var(--coral)]">
-              Não consegui carregar os leads da captura atual.
+              Não consegui carregar os leads.
             </p>
             <button
               type="button"
@@ -3899,20 +4160,23 @@ export function App() {
 
         {/* Leads */}
         {data && (
-          <section aria-label="Leads coletados" className="mt-6">
+          <section aria-label="Leads prospectados" className="mt-6">
             <h2 className="font-orbitron text-lg font-bold tracking-wider text-[var(--accent-bright)]">
               LEADS {visibleLeads.length > 0 && `· ${visibleLeads.length}`}
             </h2>
             {data.totalLeads === 0 ? (
               <p className="mt-3 max-w-3xl text-lg text-[var(--dim)]">
-                Nenhum lead coletado ainda. Escolha um segmento e uma cidade (com a UF ajuda,
-                ex.: Guarulhos/SP) e toque em Prospectar agora.
+                {queue && (queue.status === "pending" || queue.status === "in_progress")
+                  ? "Aguardando o Chris prospectar — os leads aparecem aqui sozinhos quando ele entregar."
+                  : queue?.status === "completed"
+                    ? "Nenhum lead nesse pedido. Escolha outro nicho ou cidade e aperte Prospectar agora."
+                    : "Nenhum lead ainda. Escolha um nicho e uma cidade (com a UF ajuda, ex.: Guarulhos/SP) e toque em Prospectar agora — ou fale com o Chris."}
               </p>
             ) : (
               <>
               {filtersHidAll && (
                 <p role="status" className="mt-3 max-w-3xl text-base font-semibold text-[var(--accent-bright)]">
-                  Os filtros esconderiam todos os {data.totalLeads} leads capturados —
+                  Os filtros esconderiam todos os {data.totalLeads} leads —
                   mostrando todos mesmo assim.
                 </p>
               )}
@@ -3953,6 +4217,11 @@ export function App() {
                           {lead.ratingCount != null && ` (${lead.ratingCount})`}
                         </span>
                       )}
+                      {lead.origin === "muse" && (
+                        <span className="font-tech rounded-full border border-[var(--mint)] px-3 py-1 text-xs font-bold tracking-wider text-[var(--mint)]">
+                          PROSPECTADO PELO CHRIS
+                        </span>
+                      )}
                       {lead.approached && (
                         <span className="font-tech rounded-full bg-[var(--mint)] px-3 py-1 text-xs font-bold tracking-wider text-[#06251a]">
                           JÁ ABORDEI
@@ -3960,6 +4229,11 @@ export function App() {
                       )}
                     </div>
                     {lead.address && <p className="mt-2 break-words text-base text-[var(--dim)] [overflow-wrap:anywhere]">{lead.address}</p>}
+                    {lead.note && (
+                      <p className="mt-1 break-words text-base text-[var(--dim)] [overflow-wrap:anywhere]">
+                        Obs.: {chrisText(lead.note)}
+                      </p>
+                    )}
                     {lead.phoneNational && (
                       <p className="font-tech mt-1 break-words text-base text-[var(--text)]">{lead.phoneNational}</p>
                     )}
